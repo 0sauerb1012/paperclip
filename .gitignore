@@ -1,0 +1,21 @@
+# Terraform working directory and provider cache
+.terraform/
+
+# Terraform state and crash artifacts
+*.tfstate
+*.tfstate.*
+crash.log
+crash.*.log
+
+# Local variable files containing environment-specific or sensitive values
+terraform.tfvars
+*.auto.tfvars
+
+# Terraform CLI override files
+override.tf
+override.tf.json
+*_override.tf
+*_override.tf.json
+
+# Local plan output
+*.tfplan

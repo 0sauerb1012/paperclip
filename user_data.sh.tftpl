@@ -1,0 +1,127 @@
+#!/bin/bash
+set -euxo pipefail
+
+export DEBIAN_FRONTEND=noninteractive
+
+apt-get update
+apt-get install -y ca-certificates curl git docker.io jq openssl unzip
+
+ARCH="$(dpkg --print-architecture)"
+case "$${ARCH}" in
+  amd64)
+    AWSCLI_ARCH="x86_64"
+    ;;
+  arm64)
+    AWSCLI_ARCH="aarch64"
+    ;;
+  *)
+    echo "Unsupported architecture for AWS CLI: $${ARCH}" >&2
+    exit 1
+    ;;
+esac
+
+curl -fsSL "https://awscli.amazonaws.com/awscli-exe-linux-$${AWSCLI_ARCH}.zip" -o /tmp/awscliv2.zip
+unzip -q /tmp/awscliv2.zip -d /tmp
+/tmp/aws/install --update
+rm -rf /tmp/aws /tmp/awscliv2.zip
+
+systemctl enable --now docker
+
+mkdir -p /opt/paperclip
+mkdir -p /opt/paperclip-src
+
+if [ ! -d /opt/paperclip-src/.git ]; then
+  git clone https://github.com/paperclipai/paperclip.git /opt/paperclip-src
+else
+  git -C /opt/paperclip-src fetch --depth=1 origin
+  git -C /opt/paperclip-src reset --hard origin/master
+fi
+
+cd /opt/paperclip-src
+docker build -t paperclip-local .
+
+METADATA_TOKEN="$(curl -fsSL -X PUT "http://169.254.169.254/latest/api/token" \
+  -H "X-aws-ec2-metadata-token-ttl-seconds: 21600")"
+PUBLIC_IP="$(curl -fsSL -H "X-aws-ec2-metadata-token: $${METADATA_TOKEN}" \
+  http://169.254.169.254/latest/meta-data/public-ipv4)"
+BETTER_AUTH_SECRET_VALUE="$(openssl rand -hex 32)"
+OPENAI_API_KEY_VALUE=""
+ANTHROPIC_API_KEY_VALUE=""
+
+fetch_secret_value() {
+  local secret_arn="$1"
+  local provider="$2"
+  local raw_value
+
+  raw_value="$(aws secretsmanager get-secret-value \
+    --region ${aws_region} \
+    --secret-id "$${secret_arn}" \
+    --query SecretString \
+    --output text)"
+
+  if jq -e . >/dev/null 2>&1 <<<"$${raw_value}"; then
+    if [ "$${provider}" = "openai" ]; then
+      jq -r '.OPENAI_API_KEY // .openai_api_key // .api_key // empty' <<<"$${raw_value}"
+    else
+      jq -r '.ANTHROPIC_API_KEY // .anthropic_api_key // .api_key // empty' <<<"$${raw_value}"
+    fi
+  else
+    printf '%s' "$${raw_value}"
+  fi
+}
+
+if [ -n "${openai_api_key_secret_arn}" ]; then
+  OPENAI_API_KEY_VALUE="$(fetch_secret_value "${openai_api_key_secret_arn}" openai)"
+fi
+
+if [ -n "${anthropic_api_key_secret_arn}" ]; then
+  ANTHROPIC_API_KEY_VALUE="$(fetch_secret_value "${anthropic_api_key_secret_arn}" anthropic)"
+fi
+
+cat >/etc/paperclip.env <<EOF
+HOST=0.0.0.0
+PAPERCLIP_HOME=/paperclip
+OPENAI_API_KEY=$${OPENAI_API_KEY_VALUE}
+ANTHROPIC_API_KEY=$${ANTHROPIC_API_KEY_VALUE}
+BETTER_AUTH_SECRET=$${BETTER_AUTH_SECRET_VALUE}
+PAPERCLIP_DEPLOYMENT_MODE=authenticated
+PAPERCLIP_DEPLOYMENT_EXPOSURE=private
+PAPERCLIP_PUBLIC_URL=http://$${PUBLIC_IP}:3100
+EOF
+
+chmod 600 /etc/paperclip.env
+
+cat >/etc/systemd/system/paperclip.service <<'EOF'
+[Unit]
+Description=Paperclip Docker Container
+After=docker.service network-online.target
+Requires=docker.service
+
+[Service]
+Type=simple
+EnvironmentFile=/etc/paperclip.env
+Restart=always
+RestartSec=10
+ExecStartPre=-/usr/bin/docker rm -f paperclip
+ExecStart=/usr/bin/docker run \
+  --name paperclip \
+  --pull never \
+  -p 3100:3100 \
+  --env HOST=$${HOST} \
+  --env PAPERCLIP_HOME=$${PAPERCLIP_HOME} \
+  --env OPENAI_API_KEY=$${OPENAI_API_KEY} \
+  --env ANTHROPIC_API_KEY=$${ANTHROPIC_API_KEY} \
+  --env BETTER_AUTH_SECRET=$${BETTER_AUTH_SECRET} \
+  --env PAPERCLIP_DEPLOYMENT_MODE=$${PAPERCLIP_DEPLOYMENT_MODE} \
+  --env PAPERCLIP_DEPLOYMENT_EXPOSURE=$${PAPERCLIP_DEPLOYMENT_EXPOSURE} \
+  --env PAPERCLIP_PUBLIC_URL=$${PAPERCLIP_PUBLIC_URL} \
+  -v /opt/paperclip:/paperclip \
+  paperclip-local
+ExecStop=/usr/bin/docker stop paperclip
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+systemctl daemon-reload
+systemctl enable --now paperclip.service

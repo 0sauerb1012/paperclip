@@ -1,0 +1,8 @@
+aws_region        = "us-east-2"
+name_prefix       = "paperclip"
+instance_type     = "t3.small"
+root_volume_size  = 30
+allowed_cidr      = "203.0.113.10/32"
+public_key        = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIexample replace-me@example"
+openai_api_key_secret_arn    = "arn:aws:secretsmanager:us-east-2:123456789012:secret:paperclip/openai"
+anthropic_api_key_secret_arn = "arn:aws:secretsmanager:us-east-2:123456789012:secret:paperclip/anthropic"
